@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import DemoPyPool3D from './DemoPyPool3D.vue'
 import { DEMO_POOL_DEFAULTS } from '../map/demoPyPool.js'
 
@@ -34,14 +34,10 @@ const MODE_LABEL = {
 const RESOLUTIONS = [0.05, 0.08, 0.1]
 
 const selectedKey = ref('pool')
-const uploadedMap = ref(null)
-const uploadedName = ref('')
-
-const mapInfo = computed(() => {
-  if (selectedKey.value === 'upload' && uploadedMap.value) return uploadedMap.value
-  const mock = MOCKS.find((m) => m.key === selectedKey.value) ?? MOCKS[0]
-  return JSON.parse(mock.raw)
-})
+const mapInfo = ref(JSON.parse(MOCKS[0].raw))
+const savedMaps = ref([])
+const savedCache = reactive({})
+const uploading = ref(false)
 
 const options = reactive({
   meshResolution: DEMO_POOL_DEFAULTS.meshResolution,
@@ -53,6 +49,11 @@ const options = reactive({
   lengthWeightedCutaway: DEMO_POOL_DEFAULTS.lengthWeightedCutaway,
   shapeFallback: DEMO_POOL_DEFAULTS.shapeFallback,
   shapeFallbackMargin: DEMO_POOL_DEFAULTS.shapeFallbackMargin,
+  outerSmooth: DEMO_POOL_DEFAULTS.outerSmooth,
+  outerSmoothCornerDeg: DEMO_POOL_DEFAULTS.outerSmoothCornerDeg,
+  outerSmoothPasses: DEMO_POOL_DEFAULTS.outerSmoothPasses,
+  outerSmoothAlpha: DEMO_POOL_DEFAULTS.outerSmoothAlpha,
+  outerSmoothChaikin: DEMO_POOL_DEFAULTS.outerSmoothChaikin,
 })
 const dynamicCutaway = ref(true)
 const showFeatureLines = ref(true)
@@ -65,34 +66,97 @@ const building = ref(false)
 const mapRef = ref(null)
 
 const selectMock = (key) => {
+  const mock = MOCKS.find((m) => m.key === key)
+  if (!mock) return
   selectedKey.value = key
+  mapInfo.value = JSON.parse(mock.raw)
   error.value = ''
+  report.value = null
 }
 
-const onFileChange = (event) => {
-  const file = event.target.files?.[0]
-  event.target.value = ''
-  if (!file) return
-  if (!/\.json$/i.test(file.name) && file.type && !file.type.includes('json')) {
-    error.value = '请上传 .json 文件'
-    return
+const refreshSavedMaps = async () => {
+  try {
+    const res = await fetch('/api/maps')
+    if (!res.ok) throw new Error(await res.text())
+    savedMaps.value = await res.json()
+  } catch (err) {
+    console.warn('读取本地上传地图失败', err)
   }
-  const reader = new FileReader()
-  reader.onload = () => {
-    try {
-      uploadedMap.value = JSON.parse(String(reader.result ?? ''))
-      uploadedName.value = file.name
-      selectedKey.value = 'upload'
-      error.value = ''
-      report.value = null
-    } catch (err) {
-      error.value = err?.message || 'JSON 解析失败'
+}
+
+const selectSaved = async (name) => {
+  try {
+    if (!savedCache[name]) {
+      const res = await fetch(`/api/maps/${encodeURIComponent(name)}`)
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        throw new Error(body.error || '读取上传地图失败')
+      }
+      savedCache[name] = await res.json()
     }
+    selectedKey.value = `saved:${name}`
+    mapInfo.value = savedCache[name]
+    error.value = ''
+    report.value = null
+  } catch (err) {
+    error.value = err?.message || '读取上传地图失败'
   }
-  reader.onerror = () => {
-    error.value = '读取文件失败'
+}
+
+const saveUploadedFile = async (file) => {
+  const text = await file.text()
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (err) {
+    throw new Error(err?.message || 'JSON 解析失败')
   }
-  reader.readAsText(file)
+  const res = await fetch('/api/maps', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: file.name, data }),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body.error || '保存到项目目录失败')
+  savedCache[body.name] = data
+  return body.name
+}
+
+const onFileChange = async (event) => {
+  const files = [...(event.target.files || [])]
+  event.target.value = ''
+  if (!files.length) return
+  uploading.value = true
+  error.value = ''
+  try {
+    let lastName = ''
+    for (const file of files) {
+      if (!/\.json$/i.test(file.name) && file.type && !file.type.includes('json')) {
+        throw new Error(`请上传 .json 文件：${file.name}`)
+      }
+      lastName = await saveUploadedFile(file)
+    }
+    await refreshSavedMaps()
+    if (lastName) await selectSaved(lastName)
+  } catch (err) {
+    error.value = err?.message || '上传失败'
+  } finally {
+    uploading.value = false
+  }
+}
+
+const removeSaved = async (name, event) => {
+  event?.stopPropagation?.()
+  try {
+    const res = await fetch(`/api/maps/${encodeURIComponent(name)}`, { method: 'DELETE' })
+    const body = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(body.error || '删除失败')
+    delete savedCache[name]
+    await refreshSavedMaps()
+    if (selectedKey.value === `saved:${name}`) selectMock('pool')
+  } catch (err) {
+    error.value = err?.message || '删除失败'
+  }
 }
 
 const onReady = (r) => {
@@ -105,13 +169,24 @@ const onError = (message) => {
 }
 
 const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—')
+
+onMounted(() => {
+  refreshSavedMaps()
+})
 </script>
 
 <template>
   <div class="demo">
-    <label class="upload-btn">
-      上传 JSON
-      <input type="file" accept=".json,application/json" hidden @change="onFileChange" />
+    <label class="upload-btn" :class="{ 'upload-btn--busy': uploading }">
+      {{ uploading ? '上传中…' : '上传 JSON' }}
+      <input
+        type="file"
+        accept=".json,application/json"
+        multiple
+        hidden
+        :disabled="uploading"
+        @change="onFileChange"
+      />
     </label>
 
     <div class="demo__stage" :class="{ 'demo__stage--compact': compactStage }">
@@ -145,14 +220,19 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
         >
           {{ mock.label }}
         </button>
+      </div>
+      <div v-if="savedMaps.length" class="panel__row">
+        <span class="panel__label">已保存上传：</span>
         <button
-          v-if="uploadedMap"
-          class="chip"
-          :class="{ 'chip--active': selectedKey === 'upload' }"
+          v-for="item in savedMaps"
+          :key="item.name"
+          class="chip chip--saved"
+          :class="{ 'chip--active': selectedKey === `saved:${item.name}` }"
           type="button"
-          @click="selectMock('upload')"
+          @click="selectSaved(item.name)"
         >
-          {{ uploadedName || '已上传' }}
+          <span>{{ item.label || item.name }}</span>
+          <span class="chip__remove" title="删除" @click="removeSaved(item.name, $event)">×</span>
         </button>
       </div>
 
@@ -192,6 +272,44 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
       </div>
 
       <div class="panel__row panel__row--controls">
+        <span class="panel__label">外轮廓平滑：</span>
+        <label class="toggle"><input v-model="options.outerSmooth" type="checkbox" />消除折皱（保留结构转弯）</label>
+        <label class="field">
+          拐角阈值 {{ options.outerSmoothCornerDeg.toFixed(0) }}°
+          <input
+            v-model.number="options.outerSmoothCornerDeg"
+            type="range"
+            min="15"
+            max="55"
+            step="1"
+            :disabled="!options.outerSmooth"
+          />
+        </label>
+        <label class="field">
+          平滑强度 {{ options.outerSmoothAlpha.toFixed(2) }}
+          <input
+            v-model.number="options.outerSmoothAlpha"
+            type="range"
+            min="0.35"
+            max="0.95"
+            step="0.05"
+            :disabled="!options.outerSmooth"
+          />
+        </label>
+        <label class="field">
+          Chaikin {{ options.outerSmoothChaikin }}
+          <input
+            v-model.number="options.outerSmoothChaikin"
+            type="range"
+            min="0"
+            max="5"
+            step="1"
+            :disabled="!options.outerSmooth"
+          />
+        </label>
+      </div>
+
+      <div class="panel__row panel__row--controls">
         <span class="panel__label">分区池缺 shape 时外轮廓：</span>
         <label class="field">
           策略
@@ -215,6 +333,10 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
       <div v-if="report" class="panel__info">
         <span>{{ MODE_LABEL[report.mode] ?? report.mode }} · type {{ report.inputType ?? '—' }}</span>
         <span v-if="report.shapeSource">外轮廓 {{ SHAPE_SOURCE_LABEL[report.shapeSource] ?? report.shapeSource }}</span>
+        <span v-if="report.outerSmooth">
+          平滑
+          {{ report.outerSmooth.applied ? `开·拐角 ${report.outerSmooth.corners} / 柔化 ${report.outerSmooth.soft}` : '关' }}
+        </span>
         <span>深区落差 {{ fmt(report.deepDrop, 3) }} m</span>
         <span>顶点 {{ report.vertices }} / 三角形 {{ report.triangles }}</span>
         <span>覆盖率 {{ fmt(report.coverage, 3) }}</span>
@@ -258,6 +380,10 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
   font-weight: 600;
   cursor: pointer;
   box-shadow: 0 4px 16px rgba(31, 55, 72, 0.18);
+}
+.upload-btn--busy {
+  opacity: 0.7;
+  cursor: wait;
 }
 
 .demo__stage {
@@ -355,6 +481,30 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
   background: #253746;
   border-color: #253746;
   color: #ffffff;
+}
+.chip--saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+}
+.chip--saved span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip__remove {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  line-height: 14px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.12);
+  color: inherit;
+  font-size: 14px;
+}
+.chip--active .chip__remove {
+  background: rgba(255, 255, 255, 0.22);
 }
 
 .field {

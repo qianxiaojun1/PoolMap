@@ -12,6 +12,10 @@ dist
 dist-ssr
 *.local
 
+# 本地上传的地图 JSON（保留目录）
+uploads/*
+!uploads/.gitkeep
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

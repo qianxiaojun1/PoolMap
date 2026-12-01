@@ -32,6 +32,19 @@ export const DEMO_POOL_DEFAULTS = Object.freeze({
   shapeFallback: 'union',
   /** 合成外轮廓比分区再向外扩的距离（米），模拟 pool.json 那类分区之外的平台外沿 */
   shapeFallbackMargin: 0,
+  /**
+   * 仅平滑最外轮廓：抹掉墙面折皱，但保留结构转弯。
+   * 拐角判定 = 单点转角或局部窗口转向 ≥ outerSmoothCornerDeg。
+   */
+  outerSmooth: true,
+  outerSmoothCornerDeg: 36,
+  /** 识别缓变直角时沿轮廓看的弧长窗口（米） */
+  outerSmoothWindow: 0.42,
+  outerSmoothPasses: 14,
+  /** Laplacian 混合系数 0~1，越大越光滑 */
+  outerSmoothAlpha: 0.75,
+  /** 拐角之间再做几轮 Chaikin，进一步抹平折皱 */
+  outerSmoothChaikin: 3,
 })
 
 /** 区域离外轮廓不超过该距离（米）视为贴墙：约两格 0.05m 栅格，远小于 pool.json 等样例里刻意留出的外沿 */
@@ -388,6 +401,253 @@ function chaikinRing(src, iterations = 2) {
     a = next
   }
   return ccw(a)
+}
+
+/** 顶点处有向转角（弧度），正值左拐。 */
+function vertexTurn(ring, i) {
+  const n = ring.length
+  const a = ring[(i - 1 + n) % n]
+  const b = ring[i]
+  const c = ring[(i + 1) % n]
+  const ux = b[0] - a[0]
+  const uy = b[1] - a[1]
+  const vx = c[0] - b[0]
+  const vy = c[1] - b[1]
+  const ul = Math.hypot(ux, uy) || 1
+  const vl = Math.hypot(vx, vy) || 1
+  const cross = (ux / ul) * (vy / vl) - (uy / ul) * (vx / vl)
+  const dot = Math.max(-1, Math.min(1, (ux / ul) * (vx / vl) + (uy / ul) * (vy / vl)))
+  return Math.atan2(cross, dot)
+}
+
+/** 沿轮廓回退 / 前进给定弧长后的点。 */
+function walkAlongRing(ring, start, arcLen, forward) {
+  const n = ring.length
+  let left = Math.max(0, arcLen)
+  let i = start
+  let x = ring[start][0]
+  let y = ring[start][1]
+  const step = forward ? 1 : -1
+  while (left > 1e-9) {
+    const j = (i + step + n) % n
+    const dx = ring[j][0] - x
+    const dy = ring[j][1] - y
+    const seg = Math.hypot(dx, dy) || 1e-12
+    if (seg >= left) {
+      const t = left / seg
+      return [x + dx * t, y + dy * t]
+    }
+    left -= seg
+    x = ring[j][0]
+    y = ring[j][1]
+    i = j
+    if (i === start && left < arcLen - 1e-9) break
+  }
+  return [x, y]
+}
+
+/** 以弧长窗口看局部走向变化，用于识别被折线拆散的直角。 */
+function windowTurn(ring, i, halfLen) {
+  const back = walkAlongRing(ring, i, halfLen, false)
+  const fwd = walkAlongRing(ring, i, halfLen, true)
+  const p = ring[i]
+  const ux = p[0] - back[0]
+  const uy = p[1] - back[1]
+  const vx = fwd[0] - p[0]
+  const vy = fwd[1] - p[1]
+  const ul = Math.hypot(ux, uy) || 1
+  const vl = Math.hypot(vx, vy) || 1
+  const cross = (ux / ul) * (vy / vl) - (uy / ul) * (vx / vl)
+  const dot = Math.max(-1, Math.min(1, (ux / ul) * (vx / vl) + (uy / ul) * (vy / vl)))
+  return Math.atan2(cross, dot)
+}
+
+/**
+ * 标记结构拐角（宁少勿多，避免把折皱钉死）：
+ * - 局部弧长窗口转向 ≥ 阈值，且为非极大值
+ * - 单点超大转角（≥ 50°）
+ * - 很大容差的 DP 锚点（只保 L/矩形等宏观转弯）
+ */
+function markOuterCorners(ring, cornerDeg, windowLen) {
+  const n = ring.length
+  const thresh = (Math.max(12, cornerDeg) * Math.PI) / 180
+  const sharp = (50 * Math.PI) / 180
+  const half = Math.max(0.12, windowLen * 0.5)
+  const score = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    const pt = Math.abs(vertexTurn(ring, i))
+    const wt = Math.abs(windowTurn(ring, i, half))
+    score[i] = Math.max(pt >= sharp ? pt : 0, wt >= thresh ? wt : 0)
+  }
+  const corner = new Uint8Array(n)
+  const nms = Math.max(4, Math.round(n * 0.012))
+  for (let i = 0; i < n; i++) {
+    if (score[i] < thresh) continue
+    let peak = true
+    for (let d = 1; d <= nms; d++) {
+      if (score[(i - d + n) % n] > score[i] || score[(i + d) % n] > score[i]) {
+        peak = false
+        break
+      }
+    }
+    if (peak) corner[i] = 1
+  }
+  const diag = ringDiagonal(ring)
+  const anchors = simplifyRing(ring, Math.max(0.28, Math.min(0.55, diag * 0.045)))
+  for (const a of anchors) {
+    let best = 0
+    let bestD = Infinity
+    for (let i = 0; i < n; i++) {
+      const d = dist(ring[i], a)
+      if (d < bestD) {
+        bestD = d
+        best = i
+      }
+    }
+    corner[best] = 1
+  }
+  return corner
+}
+
+/** 开折线 Chaikin，端点保持不动。 */
+function chaikinOpen(pts, iterations) {
+  if (pts.length < 3 || iterations <= 0) return pts.map((p) => [p[0], p[1]])
+  let a = pts.map((p) => [p[0], p[1]])
+  for (let it = 0; it < iterations; it++) {
+    if (a.length < 3) break
+    const next = [[a[0][0], a[0][1]]]
+    for (let i = 0; i + 1 < a.length; i++) {
+      const p = a[i]
+      const q = a[i + 1]
+      next.push([0.75 * p[0] + 0.25 * q[0], 0.75 * p[1] + 0.25 * q[1]])
+      next.push([0.25 * p[0] + 0.75 * q[0], 0.25 * p[1] + 0.75 * q[1]])
+    }
+    next.push([a[a.length - 1][0], a[a.length - 1][1]])
+    a = next
+  }
+  return a
+}
+
+/** 按弧长把开折线重采样为约 count 个点（含端点）。 */
+function resampleOpen(pts, count) {
+  if (pts.length < 2 || count < 2) return pts.map((p) => [p[0], p[1]])
+  const seg = []
+  let total = 0
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const d = dist(pts[i], pts[i + 1])
+    seg.push(d)
+    total += d
+  }
+  if (total < 1e-9) return [[pts[0][0], pts[0][1]], [pts[pts.length - 1][0], pts[pts.length - 1][1]]]
+  const out = [[pts[0][0], pts[0][1]]]
+  for (let k = 1; k < count - 1; k++) {
+    let target = (total * k) / (count - 1)
+    let acc = 0
+    for (let i = 0; i < seg.length; i++) {
+      if (acc + seg[i] >= target || i === seg.length - 1) {
+        const t = seg[i] < 1e-12 ? 0 : (target - acc) / seg[i]
+        const p = pts[i]
+        const q = pts[i + 1]
+        out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t])
+        break
+      }
+      acc += seg[i]
+    }
+  }
+  out.push([pts[pts.length - 1][0], pts[pts.length - 1][1]])
+  return out
+}
+
+/**
+ * 外轮廓强平滑：Laplacian（双邻域）+ 拐角间 Chaikin。
+ * 结构拐角钉住；freezeMask 可再钉住共享边。
+ */
+function smoothOuterContour(ring, opt, freezeMask = null) {
+  const cleaned = ccw(cleanHairpins(ring, ringDiagonal(ring)))
+  if (!opt.outerSmooth || cleaned.length < 4) {
+    return { ring: cleaned, corners: 0, soft: 0, applied: false }
+  }
+  const cornerDeg = opt.outerSmoothCornerDeg ?? DEMO_POOL_DEFAULTS.outerSmoothCornerDeg
+  const windowLen = opt.outerSmoothWindow ?? DEMO_POOL_DEFAULTS.outerSmoothWindow
+  const passes = Math.max(1, Math.round(opt.outerSmoothPasses ?? DEMO_POOL_DEFAULTS.outerSmoothPasses))
+  const alpha = Math.min(0.95, Math.max(0.05, opt.outerSmoothAlpha ?? DEMO_POOL_DEFAULTS.outerSmoothAlpha))
+  const chaikinIts = Math.max(0, Math.round(opt.outerSmoothChaikin ?? DEMO_POOL_DEFAULTS.outerSmoothChaikin))
+  const isCorner = markOuterCorners(cleaned, cornerDeg, windowLen)
+  if (freezeMask && freezeMask.length === cleaned.length) {
+    for (let i = 0; i < cleaned.length; i++) if (freezeMask[i]) isCorner[i] = 1
+  }
+  let corners = 0
+  for (const v of isCorner) if (v) corners++
+  let a = cleaned.map((p) => [p[0], p[1]])
+  const n = a.length
+  if (corners >= n - 1) {
+    return { ring: cleaned, corners, soft: 0, applied: false }
+  }
+
+  // 1) 强 Laplacian：当前点 + 左右各两点
+  for (let pass = 0; pass < passes; pass++) {
+    const next = new Array(n)
+    for (let i = 0; i < n; i++) {
+      if (isCorner[i]) {
+        next[i] = [a[i][0], a[i][1]]
+        continue
+      }
+      const p0 = a[(i - 2 + n) % n]
+      const p1 = a[(i - 1 + n) % n]
+      const p2 = a[i]
+      const p3 = a[(i + 1) % n]
+      const p4 = a[(i + 2) % n]
+      const mx = (p0[0] + p1[0] * 2 + p3[0] * 2 + p4[0]) / 6
+      const my = (p0[1] + p1[1] * 2 + p3[1] * 2 + p4[1]) / 6
+      next[i] = [p2[0] * (1 - alpha) + alpha * mx, p2[1] * (1 - alpha) + alpha * my]
+    }
+    a = next
+  }
+
+  // 2) 相邻结构拐角之间做 Chaikin，端点钉住，显著抹平段内折皱
+  if (chaikinIts > 0) {
+    const cornerIdx = []
+    for (let i = 0; i < n; i++) if (isCorner[i]) cornerIdx.push(i)
+    if (cornerIdx.length >= 1) {
+      const rebuilt = []
+      for (let c = 0; c < cornerIdx.length; c++) {
+        const i0 = cornerIdx[c]
+        const i1 = cornerIdx[(c + 1) % cornerIdx.length]
+        const span = [[a[i0][0], a[i0][1]]]
+        let i = (i0 + 1) % n
+        while (i !== i1) {
+          span.push([a[i][0], a[i][1]])
+          i = (i + 1) % n
+          if (span.length > n + 2) break
+        }
+        span.push([a[i1][0], a[i1][1]])
+        const targetCount = Math.max(2, span.length)
+        const smoothed = resampleOpen(chaikinOpen(span, chaikinIts), targetCount)
+        for (let k = 0; k + 1 < smoothed.length; k++) rebuilt.push(smoothed[k])
+      }
+      if (rebuilt.length >= 3) a = rebuilt
+    }
+  }
+
+  a = ccw(a)
+  if (a.length < 3 || Math.abs(signedArea(a)) < 1e-9 || selfIntersections(a)) {
+    return { ring: cleaned, corners, soft: Math.max(0, n - corners), applied: false, failed: true }
+  }
+  return { ring: a, corners, soft: Math.max(0, n - corners), applied: true }
+}
+
+/** 清洗 + 可选外轮廓平滑，供 flat / zoned 共用。 */
+function finalizeOuter(raw, opt, warnings, sourceName = 'outer') {
+  const base = ccw(cleanHairpins(raw, ringDiagonal(raw)))
+  if (selfIntersections(base)) throw new Error(`${sourceName} self-intersects after cleaning`)
+  const smooth = smoothOuterContour(base, opt)
+  if (smooth.failed) warnings.push(`${sourceName} 外轮廓平滑后自相交，已回退未平滑结果`)
+  else if (smooth.applied) {
+    warnings.push(
+      `${sourceName} 外轮廓平滑：保留 ${smooth.corners} 个结构拐角，柔化 ${smooth.soft} 个折皱点`,
+    )
+  }
+  return { ring: smooth.ring, outerSmooth: smooth }
 }
 
 function resampleRing(a, spacing) {
@@ -1436,14 +1696,13 @@ function synthesizeOuter(zoneRings, strategy, margin, meshResolution) {
 // ---------------------------------------------------------------------------
 
 function buildFlatPool(raw, opt, sourceName) {
-  let outer = ccw(cleanHairpins(raw, ringDiagonal(raw)))
-  if (selfIntersections(outer)) throw new Error(`${sourceName} self-intersects after cleaning`)
+  const warnings = []
+  const { ring: outer, outerSmooth } = finalizeOuter(raw, opt, warnings, sourceName)
   const depth = opt.deepDepth
   const mesh = new MeshBuilder()
   const { xy, faces } = triangulateFloor(outer, [], opt.meshResolution)
   const z = new Float64Array(xy.length / 2).fill(-depth)
   mesh.floor(xy, z, faces, solidColors(z.length, DEMO_POOL_COLORS.deepFloor))
-  const warnings = []
   const coverage = floorArea(xy, faces) / Math.abs(signedArea(outer))
   coverageWarning(coverage, warnings)
   return {
@@ -1457,6 +1716,11 @@ function buildFlatPool(raw, opt, sourceName) {
       vertices: z.length,
       triangles: faces.length / 3,
       coverage,
+      outerSmooth: {
+        applied: outerSmooth.applied,
+        corners: outerSmooth.corners,
+        soft: outerSmooth.soft,
+      },
       solver: { mode: 'constant-depth' },
       warnings,
     },
@@ -1508,15 +1772,11 @@ function addStepTransition(mesh, high, low, shared, depth) {
 }
 
 function buildSplitLevelPool(shallowRaw, deepRaw, opt) {
-  // 相邻平台不做样条平滑，否则共享边会被拉开、出现假的内壁
-  const [shallow, deep] = [
-    ['shallowArea[0].contour', shallowRaw],
-    ['deepArea.contour', deepRaw],
-  ].map(([name, raw]) => {
-    const ring = ccw(cleanHairpins(raw, ringDiagonal(raw)))
-    if (selfIntersections(ring)) throw new Error(`${name} self-intersects after cleaning`)
-    return ring
-  })
+  // 共享台阶边钉住不平滑，只柔化两侧外露墙面折皱
+  let shallow = ccw(cleanHairpins(shallowRaw, ringDiagonal(shallowRaw)))
+  let deep = ccw(cleanHairpins(deepRaw, ringDiagonal(deepRaw)))
+  if (selfIntersections(shallow)) throw new Error('shallowArea[0].contour self-intersects after cleaning')
+  if (selfIntersections(deep)) throw new Error('deepArea.contour self-intersects after cleaning')
   const diagonal = ringDiagonal([...shallow, ...deep])
   const contactTolerance = Math.max(opt.meshResolution * 2.5, diagonal * 0.02, 1e-4)
   const shallowShared = sharedBoundaryMask(shallow, deep, contactTolerance)
@@ -1525,6 +1785,24 @@ function buildSplitLevelPool(shallowRaw, deepRaw, opt) {
   const deepSharedLength = sharedLength(deep, deepShared)
   if (shallowSharedLength < opt.meshResolution || deepSharedLength < opt.meshResolution) {
     throw new Error('Shallow and deep contours do not share a measurable step boundary')
+  }
+
+  const warnings = []
+  const shallowSmooth = smoothOuterContour(shallow, opt, shallowShared)
+  const deepSmooth = smoothOuterContour(deep, opt, deepShared)
+  if (shallowSmooth.failed || deepSmooth.failed) {
+    warnings.push('高低台外轮廓平滑后自相交，已回退未平滑结果')
+  } else if (shallowSmooth.applied || deepSmooth.applied) {
+    shallow = shallowSmooth.ring
+    deep = deepSmooth.ring
+    warnings.push(
+      `外轮廓平滑：浅区拐角 ${shallowSmooth.corners}/柔化 ${shallowSmooth.soft}，深区拐角 ${deepSmooth.corners}/柔化 ${deepSmooth.soft}`,
+    )
+  }
+  const outerSmoothMeta = {
+    applied: !!(shallowSmooth.applied || deepSmooth.applied),
+    corners: (shallowSmooth.corners || 0) + (deepSmooth.corners || 0),
+    soft: (shallowSmooth.soft || 0) + (deepSmooth.soft || 0),
   }
 
   const depth = opt.deepDepth
@@ -1556,7 +1834,6 @@ function buildSplitLevelPool(shallowRaw, deepRaw, opt) {
       [shallow[j][0], shallow[j][1], 0.004],
     ])
   })
-  const warnings = []
   const coverage = areaMesh / areaRing
   coverageWarning(coverage, warnings)
   return {
@@ -1575,6 +1852,7 @@ function buildSplitLevelPool(shallowRaw, deepRaw, opt) {
       coverage,
       stepHeight: depth,
       sharedBoundaryLength: (shallowSharedLength + deepSharedLength) / 2,
+      outerSmooth: outerSmoothMeta,
       solver: { mode: 'two-constant-platforms' },
       warnings,
     },
@@ -1608,19 +1886,29 @@ function buildZonedPool(d, opt) {
   const shapeContour = d.shape?.contour
   let outer
   let shapeSource = 'json'
+  let outerSmoothMeta = { applied: false, corners: 0, soft: 0 }
   if (Array.isArray(shapeContour) && shapeContour.length) {
     const raw = parsePoints(shapeContour, 'shape.contour')
-    outer = ccw(cleanHairpins(raw, ringDiagonal(raw)))
-    if (selfIntersections(outer)) throw new Error('shape.contour self-intersects after cleaning')
+    const finalized = finalizeOuter(raw, opt, warnings, 'shape.contour')
+    outer = finalized.ring
+    outerSmoothMeta = finalized.outerSmooth
   } else {
     if (opt.shapeFallback !== 'union' && opt.shapeFallback !== 'hull') {
       throw new Error('分区泳池（浅区+斜坡+深区）需要 shape.contour 外轮廓，demo.py 原逻辑不支持缺省')
     }
     shapeSource = opt.shapeFallback
-    outer = synthesizeOuter([...shallows, ...slopeRaws, deepRaw], shapeSource, opt.shapeFallbackMargin, opt.meshResolution)
-    if (selfIntersections(outer)) throw new Error('由分区合成的外轮廓自相交')
+    const synthesized = synthesizeOuter(
+      [...shallows, ...slopeRaws, deepRaw],
+      shapeSource,
+      opt.shapeFallbackMargin,
+      opt.meshResolution,
+    )
+    if (selfIntersections(synthesized)) throw new Error('由分区合成的外轮廓自相交')
     const how = shapeSource === 'hull' ? '分区凸包' : '分区并集'
     warnings.push(`JSON 缺少 shape.contour，按${how}合成外轮廓（外扩 ${Math.max(0, opt.shapeFallbackMargin).toFixed(2)} m）`)
+    const finalized = finalizeOuter(synthesized, opt, warnings, '合成外轮廓')
+    outer = finalized.ring
+    outerSmoothMeta = finalized.outerSmooth
   }
 
   // 每个斜坡匹配最近的浅区；深区共享，但每条坡道有自己的接触点、方向、跨度和角度
@@ -1765,6 +2053,11 @@ function buildZonedPool(d, opt) {
       vertices: z.length,
       triangles: faces.length / 3,
       coverage,
+      outerSmooth: {
+        applied: outerSmoothMeta.applied,
+        corners: outerSmoothMeta.corners,
+        soft: outerSmoothMeta.soft,
+      },
       shallowCount: shallows.length,
       slopes: slopeSpecs.map((s, i) => ({
         index: s.index,

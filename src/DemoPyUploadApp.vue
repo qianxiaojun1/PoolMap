@@ -34,6 +34,11 @@ const options = reactive({
   lengthWeightedCutaway: DEMO_POOL_DEFAULTS.lengthWeightedCutaway,
   shapeFallback: DEMO_POOL_DEFAULTS.shapeFallback,
   shapeFallbackMargin: DEMO_POOL_DEFAULTS.shapeFallbackMargin,
+  outerSmooth: DEMO_POOL_DEFAULTS.outerSmooth,
+  outerSmoothCornerDeg: DEMO_POOL_DEFAULTS.outerSmoothCornerDeg,
+  outerSmoothPasses: DEMO_POOL_DEFAULTS.outerSmoothPasses,
+  outerSmoothAlpha: DEMO_POOL_DEFAULTS.outerSmoothAlpha,
+  outerSmoothChaikin: DEMO_POOL_DEFAULTS.outerSmoothChaikin,
 })
 const dynamicCutaway = ref(true)
 const showFeatureLines = ref(true)
@@ -196,6 +201,7 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
           <label class="toggle"><input v-model="showFeatureLines" type="checkbox" />区域分界线</label>
           <label class="toggle"><input v-model="options.wallFollowsFloor" type="checkbox" />池壁贴合池底</label>
           <label class="toggle"><input v-model="options.lengthWeightedCutaway" type="checkbox" />按池壁长度剖切</label>
+          <label class="toggle"><input v-model="options.outerSmooth" type="checkbox" />外轮廓平滑</label>
           <button class="chip" type="button" :disabled="!hasMap" @click="mapRef?.resetView()">重置视角</button>
         </div>
 
