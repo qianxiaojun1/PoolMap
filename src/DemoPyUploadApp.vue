@@ -39,6 +39,8 @@ const options = reactive({
   outerSmoothPasses: DEMO_POOL_DEFAULTS.outerSmoothPasses,
   outerSmoothAlpha: DEMO_POOL_DEFAULTS.outerSmoothAlpha,
   outerSmoothChaikin: DEMO_POOL_DEFAULTS.outerSmoothChaikin,
+  showWater: DEMO_POOL_DEFAULTS.showWater,
+  wallInnerColor: DEMO_POOL_DEFAULTS.wallInnerColor,
 })
 const dynamicCutaway = ref(true)
 const showFeatureLines = ref(true)
@@ -202,6 +204,11 @@ const fmt = (v, digits = 2) => (typeof v === 'number' ? v.toFixed(digits) : '—
           <label class="toggle"><input v-model="options.wallFollowsFloor" type="checkbox" />池壁贴合池底</label>
           <label class="toggle"><input v-model="options.lengthWeightedCutaway" type="checkbox" />按池壁长度剖切</label>
           <label class="toggle"><input v-model="options.outerSmooth" type="checkbox" />外轮廓平滑</label>
+          <label class="toggle"><input v-model="options.showWater" type="checkbox" />透明水面</label>
+          <label class="field">
+            内墙颜色
+            <input v-model="options.wallInnerColor" type="color" />
+          </label>
           <button class="chip" type="button" :disabled="!hasMap" @click="mapRef?.resetView()">重置视角</button>
         </div>
 

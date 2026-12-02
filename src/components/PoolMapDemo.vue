@@ -7,16 +7,13 @@ import mockRaw from '../../map_mock.json?raw'
 import mockSlopeRaw from '../../map_mock_slope.json?raw'
 import mockFlatRaw from '../../map_mock_flat.json?raw'
 import mockStepRaw from '../../map_mock_step.json?raw'
-import mockLShapeRaw from '../../map_mock_lshape.json?raw'
 import mockRectRaw from '../../mapdata/矩形.json?raw'
-import mockStepPlatformRaw from '../../mapdata/高低台.json?raw'
 import mockKidneyRaw from '../../mapdata/Kidney-shaped pool.json?raw'
 import mockDiamondMidRaw from '../../mapdata/中间钻石.json?raw'
 import mockDiamondEndRaw from '../../mapdata/一端钻石.json?raw'
 
 const MOCKS = [
   { key: 'rect', label: '矩形', raw: mockRectRaw },
-  { key: 'platform', label: '高低台', raw: mockStepPlatformRaw },
   { key: 'kidney', label: '肾形', raw: mockKidneyRaw },
   { key: 'diamond-mid', label: '中间钻石', raw: mockDiamondMidRaw },
   { key: 'diamond-end', label: '一端钻石', raw: mockDiamondEndRaw },
@@ -24,7 +21,6 @@ const MOCKS = [
   { key: 'origin', label: 'map_mock.json', raw: mockRaw },
   { key: 'flat', label: '单平面', raw: mockFlatRaw },
   { key: 'step', label: '高低台(旧)', raw: mockStepRaw },
-  { key: 'lshape', label: 'L 形池', raw: mockLShapeRaw },
 ]
 
 const selectedKey = ref('kidney')

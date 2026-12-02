@@ -6,15 +6,11 @@ import { DEMO_POOL_DEFAULTS } from '../map/demoPyPool.js'
 import poolRaw from '../../pool.json?raw'
 import exampleShapeRaw from '../../example-shape.json?raw'
 import diamondEndRaw from '../../mapdata/一端钻石.json?raw'
-import platformRaw from '../../mapdata/高低台.json?raw'
-import mockLShapeRaw from '../../map_mock_lshape.json?raw'
 
 const MOCKS = [
   { key: 'pool', label: 'pool.json', raw: poolRaw },
   { key: 'example-shape', label: 'example-shape', raw: exampleShapeRaw },
   { key: 'diamond-end', label: '一端钻石', raw: diamondEndRaw },
-  { key: 'platform', label: '高低台', raw: platformRaw },
-  { key: 'lshape', label: 'L 形池', raw: mockLShapeRaw },
 ]
 
 const SHAPE_FALLBACKS = [
@@ -54,6 +50,8 @@ const options = reactive({
   outerSmoothPasses: DEMO_POOL_DEFAULTS.outerSmoothPasses,
   outerSmoothAlpha: DEMO_POOL_DEFAULTS.outerSmoothAlpha,
   outerSmoothChaikin: DEMO_POOL_DEFAULTS.outerSmoothChaikin,
+  showWater: DEMO_POOL_DEFAULTS.showWater,
+  wallInnerColor: DEMO_POOL_DEFAULTS.wallInnerColor,
 })
 const dynamicCutaway = ref(true)
 const showFeatureLines = ref(true)
@@ -261,7 +259,12 @@ onMounted(() => {
         <label class="toggle"><input v-model="options.useJsonAngle" type="checkbox" />按 JSON 坡度推算深度</label>
         <label class="toggle"><input v-model="dynamicCutaway" type="checkbox" />旋转时动态剖切</label>
         <label class="toggle"><input v-model="showFeatureLines" type="checkbox" />区域分界线</label>
+        <label class="toggle"><input v-model="options.showWater" type="checkbox" />透明水面</label>
         <label class="toggle"><input v-model="compactStage" type="checkbox" />紧凑地图</label>
+        <label class="field field--color">
+          内墙颜色
+          <input v-model="options.wallInnerColor" type="color" />
+        </label>
         <button class="chip" type="button" @click="mapRef?.resetView()">重置视角</button>
       </div>
 
@@ -513,6 +516,15 @@ onMounted(() => {
   gap: 4px;
   font-size: 12px;
   color: #253746;
+}
+.field--color input[type='color'] {
+  width: 42px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid #acc4e1;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
 }
 
 .toggle {

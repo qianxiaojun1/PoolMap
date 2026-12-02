@@ -32,12 +32,23 @@ let requestId = 0
 
 let poolGroup = null
 let shellMesh = null
+let waterMesh = null
 let featureLines = null
 let pool = null
 let shellAzimuth = null
 let center = new THREE.Vector3()
 
 const material = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
+const waterMaterial = new THREE.MeshLambertMaterial({
+  vertexColors: true,
+  transparent: true,
+  opacity: 0.3,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  polygonOffset: true,
+  polygonOffsetFactor: -2,
+  polygonOffsetUnits: -2,
+})
 const lineMaterial = new THREE.LineBasicMaterial({
   color: new THREE.Color().setRGB(...DEMO_POOL_COLORS.featureLine, THREE.SRGBColorSpace),
   transparent: true,
@@ -95,6 +106,7 @@ function disposePool() {
   scene.remove(poolGroup)
   poolGroup = null
   shellMesh = null
+  waterMesh = null
   featureLines = null
   shellAzimuth = null
 }
@@ -183,6 +195,11 @@ function showPool(result) {
   center = new THREE.Vector3((min[0] + max[0]) / 2, 0, -(min[1] + max[1]) / 2)
   poolGroup = new THREE.Group()
   poolGroup.add(new THREE.Mesh(toGeometry(pool.base), material))
+  if (pool.water?.indices?.length) {
+    waterMesh = new THREE.Mesh(toGeometry(pool.water), waterMaterial)
+    waterMesh.renderOrder = 2
+    poolGroup.add(waterMesh)
+  }
   featureLines = buildFeatureLines(pool.featureLines)
   featureLines.visible = props.showFeatureLines
   poolGroup.add(featureLines)
@@ -285,6 +302,7 @@ onBeforeUnmount(() => {
   controls?.dispose()
   disposePool()
   material.dispose()
+  waterMaterial.dispose()
   lineMaterial.dispose()
   renderer?.dispose()
   renderer = null

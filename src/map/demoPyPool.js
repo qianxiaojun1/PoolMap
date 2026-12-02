@@ -45,6 +45,13 @@ export const DEMO_POOL_DEFAULTS = Object.freeze({
   outerSmoothAlpha: 0.75,
   /** 拐角之间再做几轮 Chaikin，进一步抹平折皱 */
   outerSmoothChaikin: 3,
+  /** 透明水面层：相对池壁顶（wallHeight）往下 waterBelowWall 米 */
+  showWater: true,
+  waterBelowWall: 0.2,
+  /** 水体相对外轮廓内缩（米），避免与内墙共面闪烁 */
+  waterInset: 0.06,
+  /** 内墙面颜色（池壁朝池内一侧） */
+  wallInnerColor: '#f1f5f9',
 })
 
 /** 区域离外轮廓不超过该距离（米）视为贴墙：约两格 0.05m 栅格，远小于 pool.json 等样例里刻意留出的外沿 */
@@ -65,6 +72,7 @@ export const DEMO_POOL_COLORS = Object.freeze({
   sectionTop: '#f7fbff',
   sectionSide: '#d9e7f3',
   cap: '#eef5fd',
+  waterSurface: '#6ec4e8',
   featureLine: [0.075, 0.34, 0.48],
 })
 
@@ -585,6 +593,11 @@ function smoothOuterContour(ring, opt, freezeMask = null) {
   }
 
   // 1) 强 Laplacian：当前点 + 左右各两点
+  //    两个关键约束（L 类型测试等采样极不均匀的轮廓会因此出尖角）：
+  //    a) 拐角是屏障：邻域走到拐角为止，不跨到拐角另一条边。否则拐角旁的点会
+  //       被另一条边上数米外的点拽过拐角（旧实现中 ±2 邻居跨拐角，偏差达 1.3 m）。
+  //    b) 邻居按距离加权（近点权重高、远点权重低）：同一条边上 0.1 m 的近邻与
+  //       数米外的远邻不能等权平均，否则长边端点附近的点会被远邻拉偏。
   for (let pass = 0; pass < passes; pass++) {
     const next = new Array(n)
     for (let i = 0; i < n; i++) {
@@ -592,14 +605,34 @@ function smoothOuterContour(ring, opt, freezeMask = null) {
         next[i] = [a[i][0], a[i][1]]
         continue
       }
-      const p0 = a[(i - 2 + n) % n]
-      const p1 = a[(i - 1 + n) % n]
-      const p2 = a[i]
-      const p3 = a[(i + 1) % n]
-      const p4 = a[(i + 2) % n]
-      const mx = (p0[0] + p1[0] * 2 + p3[0] * 2 + p4[0]) / 6
-      const my = (p0[1] + p1[1] * 2 + p3[1] * 2 + p4[1]) / 6
-      next[i] = [p2[0] * (1 - alpha) + alpha * mx, p2[1] * (1 - alpha) + alpha * my]
+      const neighbours = []
+      for (const step of [-1, -2]) {
+        const j = (i + step + n) % n
+        neighbours.push([j, step === -1 ? 2 : 1])
+        if (isCorner[j]) break
+      }
+      for (const step of [1, 2]) {
+        const j = (i + step) % n
+        neighbours.push([j, step === 1 ? 2 : 1])
+        if (isCorner[j]) break
+      }
+      let weightSum = 0
+      let mx = 0
+      let my = 0
+      for (const [j, baseWeight] of neighbours) {
+        const d = Math.hypot(a[j][0] - a[i][0], a[j][1] - a[i][1])
+        const w = baseWeight / (d + 0.02)
+        weightSum += w
+        mx += w * a[j][0]
+        my += w * a[j][1]
+      }
+      if (!(weightSum > 0)) {
+        next[i] = [a[i][0], a[i][1]]
+        continue
+      }
+      mx /= weightSum
+      my /= weightSum
+      next[i] = [a[i][0] * (1 - alpha) + alpha * mx, a[i][1] * (1 - alpha) + alpha * my]
     }
     a = next
   }
@@ -2084,9 +2117,130 @@ export function unwrapMapData(data) {
   return d
 }
 
+/** 沿法线内缩闭合环，避免水体侧壁与内墙共面。 */
+function insetRing(ring, amount) {
+  if (!(amount > 0) || ring.length < 3) return ring.map((p) => [p[0], p[1]])
+  const n = outward(ring)
+  const inset = ring.map((p, i) => [p[0] - n[i][0] * amount, p[1] - n[i][1] * amount])
+  const cleaned = ccw(cleanHairpins(inset, ringDiagonal(inset)))
+  if (cleaned.length < 3 || Math.abs(signedArea(cleaned)) < 1e-6 || selfIntersections(cleaned)) {
+    return ring.map((p) => [p[0], p[1]])
+  }
+  return cleaned
+}
+
+/**
+ * 水体体积：水面到真实池底（贴合斜坡/深浅变化），不再用最深平面一刀切。
+ * - 顶面 / 底面：沿池底三角网同一 (x,y)，底面略抬高防闪烁
+ * - 侧壁：外轮廓内缩后，按边界池底高度升到水面
+ */
+function buildWaterVolume(pool, opt) {
+  if (!opt.showWater) return null
+  const wallTop = Number.isFinite(opt.wallHeight) ? opt.wallHeight : DEMO_POOL_DEFAULTS.wallHeight
+  const below = Number.isFinite(opt.waterBelowWall) ? opt.waterBelowWall : DEMO_POOL_DEFAULTS.waterBelowWall
+  const inset = Number.isFinite(opt.waterInset) ? Math.max(0, opt.waterInset) : DEMO_POOL_DEFAULTS.waterInset
+  const zWater = wallTop - Math.max(0, below)
+  const mesh = new MeshBuilder()
+  const color = rgb(DEMO_POOL_COLORS.waterSurface)
+  const base = pool.base
+  const liftEps = 0.014
+
+  if (base?.positions?.length && base?.indices?.length) {
+    const pos = base.positions
+    const idx = base.indices
+    for (let t = 0; t < idx.length; t += 3) {
+      const ia = idx[t]
+      const ib = idx[t + 1]
+      const ic = idx[t + 2]
+      const ax = pos[3 * ia]
+      const ay = pos[3 * ia + 1]
+      const az = pos[3 * ia + 2]
+      const bx = pos[3 * ib]
+      const by = pos[3 * ib + 1]
+      const bz = pos[3 * ib + 2]
+      const cx = pos[3 * ic]
+      const cy = pos[3 * ic + 1]
+      const cz = pos[3 * ic + 2]
+      const ux = bx - ax
+      const uy = by - ay
+      const uz = bz - az
+      const vx = cx - ax
+      const vy = cy - ay
+      const vz = cz - az
+      const nx = uy * vz - uz * vy
+      const ny = uz * vx - ux * vz
+      const nz = ux * vy - uy * vx
+      const nlen = Math.hypot(nx, ny, nz) || 1
+      // 跳过立面台阶/侧墙，只取朝上的池底三角
+      if (nz / nlen < 0.25) continue
+      const zA = Math.min(az + liftEps, zWater - 0.01)
+      const zB = Math.min(bz + liftEps, zWater - 0.01)
+      const zC = Math.min(cz + liftEps, zWater - 0.01)
+      if (zA >= zWater - 1e-4 && zB >= zWater - 1e-4 && zC >= zWater - 1e-4) continue
+      const bot = [
+        [ax, ay, zA],
+        [bx, by, zB],
+        [cx, cy, zC],
+      ]
+      const top = [
+        [ax, ay, zWater],
+        [bx, by, zWater],
+        [cx, cy, zWater],
+      ]
+      mesh.add(top, [0, 0, 1], color, [[0, 1, 2]])
+      mesh.add(bot, [0, 0, 1], color, [[0, 1, 2]])
+    }
+  }
+
+  // 外轮廓侧壁：高度跟随该点附近池底，避免斜坡处侧板插到池底以下
+  let floorGrid = null
+  if (base?.positions?.length >= 6) {
+    const n = base.positions.length / 3
+    const xy = new Float64Array(n * 2)
+    for (let i = 0; i < n; i++) {
+      xy[2 * i] = base.positions[3 * i]
+      xy[2 * i + 1] = base.positions[3 * i + 1]
+    }
+    floorGrid = new PointGrid(xy, Math.max(opt.meshResolution || 0.05, 0.08))
+  }
+  const floorZAt = (x, y, fallback) => {
+    if (!floorGrid || !base) return fallback
+    const i = floorGrid.nearest(x, y)
+    if (i < 0) return fallback
+    return base.positions[3 * i + 2]
+  }
+
+  const seen = new Set()
+  for (const s of pool.shells || []) {
+    const ring = s?.ring
+    if (!Array.isArray(ring) || ring.length < 3) continue
+    const key = ring.map((p) => `${p[0].toFixed(3)},${p[1].toFixed(3)}`).join('|')
+    if (seen.has(key)) continue
+    seen.add(key)
+    const fallback =
+      typeof s.floor === 'number' ? s.floor : Array.isArray(s.floor) && s.floor.length ? Math.min(...s.floor) : pool.floorZRange?.[0] ?? 0
+    try {
+      const outer = insetRing(ccw(ring), inset)
+      const bottomRing = outer.map((p, i) => {
+        const zEdge = Array.isArray(s.floor) ? s.floor[Math.min(i, s.floor.length - 1)] : fallback
+        const z = floorZAt(p[0], p[1], zEdge) + liftEps
+        return Math.min(z, zWater - 0.01)
+      })
+      if (bottomRing.every((z) => z >= zWater - 1e-4)) continue
+      const n3 = outward(outer).map((v) => [v[0], v[1], 0])
+      mesh.band(lift(outer, bottomRing), lift(outer, zWater), DEMO_POOL_COLORS.waterSurface, n3)
+    } catch {
+      // skip bad ring
+    }
+  }
+
+  const result = mesh.result()
+  return result.indices.length ? result : null
+}
+
 /**
  * 构建池底及静态部件。返回值里 shells 交给 buildDemoPoolShell 按方位角生成池壁。
- * @returns {{mode, base, shells, featureLines, floorZRange, report}}
+ * @returns {{mode, base, shells, featureLines, floorZRange, water, report}}
  */
 export function buildDemoPool(data, options = {}) {
   const opt = { ...DEMO_POOL_DEFAULTS, ...options }
@@ -2124,9 +2278,11 @@ export function buildDemoPool(data, options = {}) {
     min: [lo[0] - pad, lo[1] - pad, result.floorZRange[0] - 0.15],
     max: [hi[0] + pad, hi[1] + pad, opt.wallHeight + opt.copingHeight],
   }
+  result.water = buildWaterVolume(result, opt)
   result.report.mode = result.mode
   result.report.inputType = d.type
   result.report.meshResolution = opt.meshResolution
+  result.report.showWater = !!result.water
   result.report.buildMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
   return result
 }
@@ -2134,6 +2290,7 @@ export function buildDemoPool(data, options = {}) {
 /** 池壁 + 压顶 + 剖切截面；面向观察者一侧（wallFraction 之外）的池壁被切掉。 */
 function addPoolShell(mesh, outer, outerFloor, opt, boundaryMask, azimuthDeg) {
   const c = DEMO_POOL_COLORS
+  const wallInner = opt.wallInnerColor || c.wallInner
   const n = outward(outer)
   const n3 = n.map((v) => [v[0], v[1], 0])
   const negN3 = n.map((v) => [-v[0], -v[1], 0])
@@ -2160,7 +2317,7 @@ function addPoolShell(mesh, outer, outerFloor, opt, boundaryMask, azimuthDeg) {
   const wallTop = opt.wallHeight
   const copingTop = wallTop + opt.copingHeight
   const below = (dz) => floor.map((f) => f - dz)
-  mesh.band(lift(outer, floor), lift(outer, wallTop), c.wallInner, negN3, keep)
+  mesh.band(lift(outer, floor), lift(outer, wallTop), wallInner, negN3, keep)
   mesh.band(lift(shell, below(0.12)), lift(shell, wallTop), c.wallOuter, n3, keep)
   // 白色压顶：上表面 + 内外两个侧面
   mesh.band(lift(outer, copingTop), lift(shell, copingTop), c.copingTop, up, keep)
